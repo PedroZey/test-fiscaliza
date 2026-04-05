@@ -73,17 +73,43 @@ Aberta → Em Analise → Em Andamento → Resolvida → Fechada
 
 ---
 
+## Seguranca
+
+Este item **sera avaliado**. O codigo deve demonstrar boas praticas de seguranca em todas as camadas.
+
+### Backend
+
+- **Sanitizacao de entrada** — nunca confiar em dados vindos do cliente. Validar e sanitizar todo input antes de processar
+- **SQL Injection** — usar queries parametrizadas ou ORM. Nunca concatenar input do usuario em SQL
+- **Protecao de rotas** — todas as rotas (exceto login) devem exigir token JWT valido. Verificar expiracao e assinatura
+- **Rate limiting** — proteger endpoints de autenticacao contra brute force
+- **Senhas** — armazenar com hash seguro (bcrypt/argon2). Nunca em texto plano
+- **Respostas de erro** — nao expor stack traces, queries ou detalhes internos ao cliente. Mensagens genericas para o usuario, detalhes apenas em log
+- **CORS** — configurar origens permitidas. Nao usar `*` em producao
+- **Validacao robusta** — validar tipos, tamanhos, formatos e regras de negocio no backend independente do frontend
+
+### Frontend
+
+- **XSS** — nao usar `dangerouslySetInnerHTML` ou equivalentes. Escapar conteudo dinamico
+- **Responsividade** — o layout deve funcionar em desktop, tablet e mobile. Usar breakpoints do MUI (`xs`, `sm`, `md`, `lg`). Testar em diferentes resolucoes
+- **Tokens** — armazenar JWT de forma segura. Nao expor tokens em URLs ou localStorage sem necessidade
+- **Validacao no cliente** — validar formularios com React Hook Form + Zod antes de enviar, mas nunca depender apenas da validacao do frontend
+- **Feedback ao usuario** — exibir mensagens claras de erro/sucesso. Nao deixar o usuario sem saber o que aconteceu
+
+---
+
 ## O que sera avaliado
 
 | Criterio | Peso |
 |----------|------|
-| Codigo limpo e organizado | 20% |
-| Validacoes frontend + backend | 15% |
+| Codigo limpo e organizado | 15% |
+| Seguranca (backend + frontend) | 15% |
+| Validacoes frontend + backend | 10% |
 | Regras de negocio corretas | 20% |
+| Responsividade do frontend | 10% |
 | Componentizacao e reutilizacao | 10% |
 | Tratamento de erros (UX) | 10% |
 | Git (commits atomicos, mensagens claras) | 10% |
-| Arquitetura limpa do zero | 15% |
 
 ---
 
@@ -102,6 +128,7 @@ Aberta → Em Analise → Em Andamento → Resolvida → Fechada
 |-----|--------|
 | Leticia | `leticia` |
 | Ylan | `ylan` |
+| Pedro | `pedro` |
 
 ---
 
