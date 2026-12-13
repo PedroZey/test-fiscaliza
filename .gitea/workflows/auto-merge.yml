@@ -1,0 +1,252 @@
+name: Esteira Auto-Merge
+on:
+  workflow_run:
+    workflows: [PR Review (agente)]
+    types: [completed]
+jobs:
+  merge:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validar aprovação, mergear SHA exato e notificar pipeline
+        env:
+          APPROVED_SHA: ${{ github.event.workflow_run.head_sha }}
+          REVIEW_TOKEN: ${{ secrets.REVIEW_TOKEN }}
+          API: ${{ github.api_url }}
+          REPOSITORY: ${{ github.repository }}
+          CALLBACK_URL: ${{ secrets.SYNARA_PIPELINE_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.SYNARA_PIPELINE_CALLBACK_SECRET }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import os
+          import sys
+          import time
+          from datetime import datetime, timezone
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import quote, urlencode, urlparse
+          from urllib.request import Request, urlopen
+
+          token = os.environ["REVIEW_TOKEN"]
+          api = os.environ["API"].rstrip("/")
+          repository = os.environ["REPOSITORY"]
+          approved_sha = os.environ["APPROVED_SHA"]
+          callback_url = os.environ.get("CALLBACK_URL", "")
+          callback_secret = os.environ.get("CALLBACK_SECRET", "")
+          repo_path = "/".join(quote(part, safe="") for part in repository.split("/"))
+          auth_headers = {"Authorization": f"token {token}", "Accept": "application/json"}
+
+          def request(url, method="GET", payload=None, headers=None):
+              data = None if payload is None else json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+              request_headers = dict(headers or {})
+              if data is not None:
+                  request_headers["Content-Type"] = "application/json"
+              req = Request(url, data=data, headers=request_headers, method=method)
+              try:
+                  with urlopen(req, timeout=30) as response:
+                      body = response.read()
+                      return response.status, body
+              except HTTPError as error:
+                  return error.code, error.read()
+              except URLError as error:
+                  raise RuntimeError(f"HTTP request failed: {error.reason}") from error
+
+          def get_with_retry(url, headers=None):
+              # GETs sao idempotentes: retry com backoff 0/5/15/30/60s so em
+              # rede/5xx/429. 401/403/404 falham imediato (config). POSTs
+              # (merge, callback) NUNCA passam por aqui — ficam sem retry cego.
+              delays = [0, 5, 15, 30, 60]
+              last = None
+              for attempt, delay in enumerate(delays):
+                  if delay:
+                      time.sleep(delay)
+                  try:
+                      status, body = request(url, headers=headers)
+                  except RuntimeError:
+                      if attempt == len(delays) - 1:
+                          raise
+                      continue
+                  last = (status, body)
+                  if status == 200:
+                      return status, body
+                  if status in (401, 403, 404):
+                      return status, body
+                  if status == 429 or 500 <= status <= 599:
+                      if attempt == len(delays) - 1:
+                          return status, body
+                      continue
+                  return status, body
+              return last if last is not None else (0, b"")
+
+          def get_json(url):
+              status, body = get_with_retry(url, headers=auth_headers)
+              if status != 200:
+                  raise RuntimeError(f"Gitea GET failed with HTTP {status}")
+              return json.loads(body)
+
+          def pages(path):
+              result = []
+              page = 1
+              while True:
+                  separator = "&" if "?" in path else "?"
+                  url = f"{api}/repos/{repo_path}/{path}{separator}{urlencode({'limit': 100, 'page': page})}"
+                  items = get_json(url)
+                  if not isinstance(items, list):
+                      raise RuntimeError("Gitea returned an unexpected paginated response")
+                  result.extend(items)
+                  if len(items) < 100:
+                      return result
+                  page += 1
+
+          if not token or not approved_sha or len(approved_sha) != 40:
+              raise RuntimeError("Missing token or invalid approved commit SHA")
+
+          # Validate the callback target BEFORE merging: never merge when the
+          # post-merge report cannot be delivered.
+          if not callback_url or not callback_secret:
+              raise RuntimeError("Callback URL/secret is not configured; refusing to merge")
+          if urlparse(callback_url).scheme != "https":
+              raise RuntimeError("Callback URL must use HTTPS")
+
+          # Confirm the green gate against Gitea, rather than trusting only the event payload.
+          # Only the LATEST status per context counts — an older success does
+          # not authorize merging a newer state. Both contexts must be green:
+          # esteira/deterministico (job sem agente) AND esteira/juiz (veredito).
+          def latest_status(context):
+              items = [
+                  item for item in statuses
+                  if isinstance(item, dict) and item.get("context") == context
+              ]
+              if not items:
+                  raise RuntimeError(f"{context} has no status for the approved SHA")
+              latest = items[-1]
+              if latest.get("state") != "success":
+                  raise RuntimeError(f"{context} is not successful for the approved SHA (latest state: {latest.get('state')})")
+              return latest
+
+          statuses = pages(f"commits/{quote(approved_sha, safe='')}/statuses")
+          if isinstance(statuses, dict):
+              statuses = statuses.get("statuses", [])
+          if not isinstance(statuses, list):
+              raise RuntimeError("esteira statuses response is malformed")
+          latest_status("esteira/deterministico")
+          latest_status("esteira/juiz")
+
+          pull_requests = pages("pulls?state=open")
+          matching = [
+              pr for pr in pull_requests
+              if isinstance(pr, dict)
+              and pr.get("head", {}).get("sha") == approved_sha
+              and isinstance(pr.get("number"), int)
+          ]
+          if not matching:
+              print("No open PR has the approved SHA; nothing to merge.")
+              sys.exit(0)
+          if len(matching) != 1:
+              raise RuntimeError("More than one open PR has the approved SHA; refusing ambiguous merge")
+          pr_number = matching[0]["number"]
+          pr_path = f"{api}/repos/{repo_path}/pulls/{pr_number}"
+
+          # Capture all notification data before the merge; PR text is always JSON data, never shell code.
+          pr = get_json(pr_path)
+          if pr.get("head", {}).get("sha") != approved_sha or pr.get("state") != "open":
+              raise RuntimeError("PR head or state changed before merge")
+
+          # Formal review gate: the latest review on this PR must be APPROVED
+          # bound to the exact approved SHA. A self-declared status success
+          # without a posted APPROVED review never merges.
+          reviews = pages(f"pulls/{pr_number}/reviews")
+          approved_reviews = [
+              r for r in reviews
+              if isinstance(r, dict) and r.get("state") == "APPROVED"
+              and isinstance(r.get("commit_id"), str)
+              and r["commit_id"].lower() == approved_sha.lower()
+          ]
+          if not approved_reviews:
+              raise RuntimeError("No APPROVED review bound to the approved SHA; refusing to merge on status alone")
+          changed_files = pages(f"pulls/{pr_number}/files")
+          changed_files = [item["filename"] for item in changed_files if isinstance(item, dict) and isinstance(item.get("filename"), str)]
+          tests = [
+              {"context": item.get("context", ""), "state": item.get("state", ""), "description": item.get("description", "")}
+              for item in statuses if isinstance(item, dict)
+          ]
+
+          # Bind the merge request to the exact commit that received the green gate.
+          merge_status, merge_body = request(
+              f"{pr_path}/merge",
+              method="POST",
+              payload={"Do": "squash", "head_commit_id": approved_sha,
+                       "merge_title": "Esteira: merge automatico apos aprovacao do juiz limpo"},
+              headers=auth_headers,
+          )
+          try:
+              merge_result = json.loads(merge_body)
+          except (UnicodeDecodeError, json.JSONDecodeError):
+              merge_result = {}
+          if merge_status != 200 or merge_result.get("merged") is not True:
+              detail = merge_result.get("message", "") if isinstance(merge_result, dict) else ""
+              suffix = f": {detail}" if detail else ""
+              raise RuntimeError(f"Gitea merge failed (HTTP {merge_status}){suffix}")
+          merge_sha = merge_result.get("sha")
+          if not isinstance(merge_sha, str) or not merge_sha:
+              raise RuntimeError("Gitea confirmed merge without a merge commit SHA; callback not sent")
+          merged_pr = get_json(pr_path)
+          if merged_pr.get("state") != "closed" or merged_pr.get("merged") is not True:
+              raise RuntimeError("Merge endpoint succeeded but PR metadata does not confirm merged state")
+          if merged_pr.get("merge_commit_sha") and merged_pr["merge_commit_sha"] != merge_sha:
+              raise RuntimeError("PR metadata merge SHA differs from confirmed merge response")
+
+          merged_at = merged_pr.get("merged_at") or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+          # Server contract (postMergeCallback.ts): fields repository/merged/
+          # number/headSha/approvedSha/mergeCommitSha; HMAC-SHA256 over
+          # "timestamp.rawBody" in x-synara-signature: sha256=<hex>.
+          payload = {
+              "repository": repository,
+              "merged": True,
+              "number": pr_number,
+              "headSha": approved_sha,
+              "approvedSha": approved_sha,
+              "mergeCommitSha": merge_sha,
+              "title": pr.get("title", ""),
+              "body": pr.get("body") or "",
+              "htmlUrl": pr.get("html_url", ""),
+              "changedFiles": changed_files,
+              "reviewerVerdict": "APROVAR",
+              "tests": tests,
+              "mergedAt": merged_at,
+          }
+          raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+          timestamp = str(int(time.time()))
+          signature = "sha256=" + hmac.new(
+              callback_secret.encode("utf-8"),
+              timestamp.encode("ascii") + b"." + raw_body,
+              hashlib.sha256,
+          ).hexdigest()
+          callback_headers = {
+              "Content-Type": "application/json",
+              "X-Synara-Timestamp": timestamp,
+              "X-Synara-Signature": signature,
+          }
+          req = Request(callback_url, data=raw_body, headers=callback_headers, method="POST")
+          try:
+              with urlopen(req, timeout=30) as response:
+                  callback_status = response.status
+                  callback_body = response.read().decode("utf-8", "replace")
+          except HTTPError as error:
+              callback_status = error.code
+              callback_body = error.read().decode("utf-8", "replace")
+          except URLError as error:
+              raise RuntimeError("Callback delivery failed after confirmed merge; merge was not retried") from error
+          if not 200 <= callback_status < 300:
+              raise RuntimeError(f"Callback delivery failed with HTTP {callback_status}; merge was not retried")
+          try:
+              callback_result = json.loads(callback_body)
+          except (UnicodeDecodeError, json.JSONDecodeError):
+              callback_result = {}
+          if callback_result.get("ok") is not True or callback_result.get("merged") is not True:
+              raise RuntimeError("Callback did not confirm merged=true; merge was not retried")
+          print(f"PR #{pr_number} merged at {merge_sha}; callback accepted (HTTP {callback_status}).")
+          PY
