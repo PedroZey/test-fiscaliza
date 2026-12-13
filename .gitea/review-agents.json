@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "globalTimeoutSeconds": 1800,
+  "agents": [
+    {
+      "name": "claude-opus",
+      "driver": "claude-code",
+      "credentialEnv": "ANTHROPIC_API_KEY",
+      "baseUrlEnv": "ANTHROPIC_BASE_URL",
+      "timeoutSeconds": 600,
+      "maxAttempts": 2,
+      "enabled": true
+    },
+    {
+      "name": "copilot",
+      "driver": "copilot-cli",
+      "credentialEnv": "COPILOT_TOKEN",
+      "timeoutSeconds": 600,
+      "maxAttempts": 2,
+      "enabled": false
+    },
+    {
+      "name": "claude-second",
+      "driver": "claude-code",
+      "credentialEnv": "ANTHROPIC_API_KEY_SECOND",
+      "baseUrlEnv": "ANTHROPIC_BASE_URL",
+      "timeoutSeconds": 600,
+      "maxAttempts": 2,
+      "enabled": false
+    }
+  ]
+}
