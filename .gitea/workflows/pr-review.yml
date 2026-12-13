@@ -1,0 +1,331 @@
+name: PR Review (agente)
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+jobs:
+  deterministico:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Preflight fail-loud (pending primeiro) e checks deterministicos
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_SHA: ${{ github.event.pull_request.head.sha }}
+          REVIEW_TOKEN: ${{ secrets.REVIEW_TOKEN }}
+          API: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "== deterministico: preflight (token, API com retry, pr.json, head.sha, diff nao-vazio)"
+          api_call() {
+            local path="$1" out="$2"
+            local delays=(0 5 15 30 60)
+            local attempt=0 code=""
+            for delay in "${delays[@]}"; do
+              [ "$delay" -gt 0 ] && sleep "$delay"
+              attempt=$((attempt + 1))
+              code=$(curl -sS -o "$out" -w '%{http_code}' -H "Authorization: token $REVIEW_TOKEN" -H "Accept: application/json" "$API/repos/$REPO$path" 2>/tmp/curl.err) || code=000
+              case "$code" in
+                2*) return 0 ;;
+                401|403|404) echo "API recusou $path com HTTP $code (configuracao/token) na tentativa $attempt" >&2; return 2 ;;
+                429|5*) echo "API transitoria em $path: HTTP $code (tentativa $attempt)" ;;
+                *) echo "API erro de rede em $path: HTTP $code (tentativa $attempt)"; head -c 300 /tmp/curl.err >&2 || true ;;
+              esac
+            done
+            echo "API indisponivel em $path apos $attempt tentativas (ultimo HTTP $code)" >&2
+            return 1
+          }
+          post_status() {
+            local sha="$1" state="$2" context="$3" desc="$4"
+            local payload http attempt=0 delays=(0 5 15 30 60)
+            if [ ${#desc} -gt 240 ]; then desc="${desc:0:239}…"; fi
+            payload=$(printf '{"state":"%s","context":"%s","description":%s,"target_url":"%s/repos/%s/pulls/%s"}' \
+              "$state" "$context" "$(printf '%s' "$desc" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
+              "$API" "$REPO" "$PR_NUMBER")
+            for delay in "${delays[@]}"; do
+              [ "$delay" -gt 0 ] && sleep "$delay"
+              attempt=$((attempt + 1))
+              http=$(printf '%s' "$payload" | curl -sS -o /tmp/status.out -w '%{http_code}' -X POST \
+                -H "Authorization: token $REVIEW_TOKEN" -H "Content-Type: application/json" --data-binary @- \
+                "$API/repos/$REPO/statuses/$sha" 2>/tmp/curl.err) || http=000
+              case "$http" in
+                2*) return 0 ;;
+                401|403|404|422) echo "POST status $context recusado HTTP $http (configuracao)" >&2; return 2 ;;
+                429|5*) echo "POST status $context transitorio HTTP $http (tentativa $attempt)" ;;
+                *) echo "POST status $context erro de rede HTTP $http (tentativa $attempt)" ;;
+              esac
+            done
+            echo "POST status $context falhou apos $attempt tentativas" >&2
+            return 1
+          }
+          fail_early() {
+            local desc="$1" state="${2:-error}"
+            echo "FALHA: $desc" >&2
+            if [ -n "${HEAD_SHA:-}" ] && [ -n "${REVIEW_TOKEN:-}" ]; then
+              post_status "$HEAD_SHA" "$state" "esteira/deterministico" "$desc" || true
+              post_status "$HEAD_SHA" "error" "esteira/juiz" "não executado: determinístico falhou" || true
+            fi
+            exit 1
+          }
+          [ -n "${REVIEW_TOKEN:-}" ] || fail_early "REVIEW_TOKEN ausente (configuração da esteira)"
+          [ -n "${PR_NUMBER:-}" ] || fail_early "PR_NUMBER ausente no evento"
+          [ -n "${EVENT_SHA:-}" ] || fail_early "EVENT_SHA ausente no evento"
+          HEAD_SHA="$EVENT_SHA"
+          if ! post_status "$HEAD_SHA" "pending" "esteira/deterministico" "Determinístico: checks em andamento"; then
+            echo "Aviso: nao foi possivel postar pending inicial (segue; o status final e obrigatorio)." >&2
+          fi
+
+          echo "== baixar pr.json (retry) e validar estrutura"
+          if ! api_call "/pulls/$PR_NUMBER" /tmp/pr.json; then
+            [ $? -eq 2 ] && fail_early "API recusou o PR (token/configuração)" || fail_early "API indisponível ao ler o PR após retries"
+          fi
+          python3 - <<'PY'
+          import json, os, sys
+          try:
+              pr = json.load(open("/tmp/pr.json"))
+          except Exception as e:
+              print(f"pr.json invalido: {e}", file=sys.stderr); sys.exit(1)
+          head = (pr.get("head") or {}).get("sha", "")
+          event = os.environ.get("EVENT_SHA", "")
+          if not head or len(head) != 40:
+              print("head.sha ausente/invalido na API do PR", file=sys.stderr); sys.exit(1)
+          if event and head.lower() != event.lower():
+              print(f"head.sha divergiu do evento: api={head} evento={event}", file=sys.stderr); sys.exit(1)
+          base_ref = (pr.get("base") or {}).get("ref") or "main"
+          print(f"HEAD_SHA={head}")
+          print(f"BASE_REF={base_ref}")
+          PY
+          # Exporta HEAD_SHA/BASE_REF validados (o python acima so imprime; reaplica com asserts).
+          HEAD_SHA=$(python3 -c "import json; print(json.load(open('/tmp/pr.json')).get('head',{}).get('sha','') or '')")
+          BASE_REF=$(python3 -c "import json; print(json.load(open('/tmp/pr.json')).get('base',{}).get('ref','main') or 'main')")
+          [ -n "$HEAD_SHA" ] || fail_early "head.sha vazio"
+          [ "$HEAD_SHA" = "$EVENT_SHA" ] || fail_early "head.sha divergiu do evento"
+          export HEAD_SHA BASE_REF
+          echo "head.sha=$HEAD_SHA base_ref=$BASE_REF"
+
+          echo "== baixar diff.files (retry) e montar checkout do HEAD"
+          if ! api_call "/pulls/$PR_NUMBER/files?limit=1000" /tmp/pr-files.json; then
+            [ $? -eq 2 ] && fail_early "API recusou a lista de arquivos (token/configuração)" || fail_early "API indisponível ao listar arquivos após retries"
+          fi
+          python3 - <<'PY'
+          import json, sys
+          try:
+              data = json.load(open("/tmp/pr-files.json"))
+          except Exception as e:
+              print(f"pr-files.json invalido: {e}", file=sys.stderr); sys.exit(1)
+          if not isinstance(data, list) or len(data) == 0:
+              print("diff vazio: nenhum arquivo no PR", file=sys.stderr); sys.exit(2)
+          names = [i.get("filename") for i in data if isinstance(i, dict) and i.get("filename")]
+          if not names:
+              print("diff vazio: lista sem filenames", file=sys.stderr); sys.exit(2)
+          print(f"arquivos no diff: {len(names)}")
+          PY
+          files_exit=$?
+          if [ $files_exit -ne 0 ]; then fail_early "diff vazio ou lista de arquivos invalida" failure; fi
+
+          mkdir -p /tmp/workspace-head
+          cd /tmp/workspace-head
+          git init -q . 2>/dev/null || true
+          git remote remove origin 2>/dev/null || true
+          git remote add origin "https://x-access-token:$REVIEW_TOKEN@git.resolvoia.com.br/$REPO.git"
+          git fetch -q --depth=1 origin "$HEAD_SHA"
+          git checkout -q FETCH_HEAD
+          checked=$(git rev-parse HEAD)
+          [ "$checked" = "$HEAD_SHA" ] || fail_early "checkout do HEAD divergiu: esperado $HEAD_SHA obtido $checked"
+
+          echo "== baixar scripts deterministicos da BASE (nunca do head)"
+          mkdir -p /tmp/review-scripts
+          for script in deterministic-checks.mjs review-pool.mjs; do
+            path="packages/shared/src/skills/pipeline-reviewer/scripts/$script"
+            api_call "/contents/$path?ref=$BASE_REF" "/tmp/review-scripts/$script.json"
+            python3 -c "import json,base64,sys; d=json.load(open('/tmp/review-scripts/$script.json')); c=d.get('content',''); sys.stdout.write(base64.b64decode(c.replace(chr(10),'' )).decode() if c else '')" > "/tmp/review-scripts/$script"
+            [ -s "/tmp/review-scripts/$script" ] || fail_early "script $script vazio/ausente na base ($BASE_REF)"
+            node --check "/tmp/review-scripts/$script" || fail_early "script $script com erro de sintaxe"
+          done
+
+          echo "== baixar esteira.config.json DA BASE (stack do repo; ausente = deteccao por marcadores)"
+          # A config por repo (.gitea/esteira.config.json) vem DA BASE via API,
+          # nunca do head (anti-tamper): o deterministico le daqui
+          # (ESTEIRA_CONFIG_FILE), nao da copia do checkout do HEAD.
+          if api_call "/contents/.gitea/esteira.config.json?ref=$BASE_REF" /tmp/esteira-config.json 2>/dev/null; then
+            python3 -c "import json,base64; d=json.load(open('/tmp/esteira-config.json')); c=d.get('content',''); open('/tmp/esteira.config.json','w').write(base64.b64decode(c.replace(chr(10),'')).decode() if c else '')"
+            if [ -s /tmp/esteira.config.json ]; then
+              export ESTEIRA_CONFIG_FILE=/tmp/esteira.config.json
+              echo "esteira.config.json da base carregado"
+            else
+              echo "aviso: esteira.config.json da base vazio; deteccao por marcadores" >&2
+            fi
+          else
+            echo "aviso: sem esteira.config.json na base ($BASE_REF); deteccao por marcadores" >&2
+          fi
+
+          echo "== rodar deterministic-checks (preflight+formato+escopo+checks da stack+testes focados)"
+          export WORKSPACE_HEAD=/tmp/workspace-head
+          export DETERMINISTIC_SUMMARY_FILE=/tmp/review-out/deterministic-summary.txt
+          mkdir -p /tmp/review-out
+          set +e
+          node /tmp/review-scripts/deterministic-checks.mjs | tee /tmp/review-out/deterministic.log
+          det_exit=${PIPESTATUS[0]}
+          set -e
+          if [ $det_exit -ne 0 ]; then
+            echo "deterministic-checks saiu $det_exit (o script ja postou o status com o motivo e postou esteira/juiz=error)" >&2
+            exit 1
+          fi
+          echo "deterministico OK (status esteira/deterministico=success postado pelo script)"
+      - name: Publicar resumo deterministico como artefato (juiz consome como evidencia)
+        if: always()
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/review-out
+          if [ -s /tmp/review-out/deterministic-summary.txt ]; then
+            echo "resumo deterministico disponivel para o job juiz" >&2
+          else
+            echo "aviso: resumo deterministico nao encontrado (job anterior falhou antes de escrever)" >&2
+            echo "Resumo deterministico indisponivel nesta rodada." > /tmp/review-out/deterministic-summary.txt
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: deterministic-summary-${{ github.event.pull_request.number }}
+          path: /tmp/review-out/deterministic-summary.txt
+          retention-days: 7
+
+  juiz:
+    needs: deterministico
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deterministic-summary-${{ github.event.pull_request.number }}
+          path: /tmp/review-out
+        continue-on-error: true
+      - name: Pool de juizes limpos (contexto limpo, veredito explicito ou erro visivel)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          REVIEW_TOKEN: ${{ secrets.REVIEW_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          COPILOT_TOKEN: ${{ secrets.COPILOT_TOKEN }}
+          API: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          WORKSPACE_BASE: /tmp/workspace-base
+        run: |
+          set -euo pipefail
+          echo "== juiz: preflight do pool (config da BASE, nunca do head)"
+          api_call() {
+            local path="$1" out="$2"
+            local delays=(0 5 15 30 60)
+            local attempt=0 code=""
+            for delay in "${delays[@]}"; do
+              [ "$delay" -gt 0 ] && sleep "$delay"
+              attempt=$((attempt + 1))
+              code=$(curl -sS -o "$out" -w '%{http_code}' -H "Authorization: token $REVIEW_TOKEN" -H "Accept: application/json" "$API/repos/$REPO$path" 2>/tmp/curl.err) || code=000
+              case "$code" in
+                2*) return 0 ;;
+                401|403|404) echo "API recusou $path com HTTP $code (configuracao/token) na tentativa $attempt" >&2; return 2 ;;
+                429|5*) echo "API transitoria em $path: HTTP $code (tentativa $attempt)" ;;
+                *) echo "API erro de rede em $path: HTTP $code (tentativa $attempt)" ;;
+              esac
+            done
+            echo "API indisponivel em $path apos $attempt tentativas (ultimo HTTP $code)" >&2
+            return 1
+          }
+          post_status() {
+            local sha="$1" state="$2" context="$3" desc="$4"
+            local payload http attempt=0 delays=(0 5 15 30 60)
+            if [ ${#desc} -gt 240 ]; then desc="${desc:0:239}…"; fi
+            payload=$(printf '{"state":"%s","context":"%s","description":%s,"target_url":"%s/repos/%s/pulls/%s"}' \
+              "$state" "$context" "$(printf '%s' "$desc" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
+              "$API" "$REPO" "$PR_NUMBER")
+            for delay in "${delays[@]}"; do
+              [ "$delay" -gt 0 ] && sleep "$delay"
+              attempt=$((attempt + 1))
+              http=$(printf '%s' "$payload" | curl -sS -o /tmp/status.out -w '%{http_code}' -X POST \
+                -H "Authorization: token $REVIEW_TOKEN" -H "Content-Type: application/json" --data-binary @- \
+                "$API/repos/$REPO/statuses/$sha" 2>/tmp/curl.err) || http=000
+              case "$http" in
+                2*) return 0 ;;
+                401|403|404|422) echo "POST status $context recusado HTTP $http (configuracao)" >&2; return 2 ;;
+                429|5*) echo "POST status $context transitorio HTTP $http (tentativa $attempt)" ;;
+                *) echo "POST status $context erro de rede HTTP $http (tentativa $attempt)" ;;
+              esac
+            done
+            echo "POST status $context falhou apos $attempt tentativas" >&2
+            return 1
+          }
+          fail_pool() {
+            local desc="$1"
+            echo "FALHA(pool): $desc" >&2
+            if [ -n "${HEAD_SHA:-}" ] && [ -n "${REVIEW_TOKEN:-}" ]; then
+              post_status "$HEAD_SHA" "error" "esteira/juiz" "pool esgotado: $desc" || true
+            fi
+            exit 1
+          }
+          [ -n "${REVIEW_TOKEN:-}" ] || fail_pool "REVIEW_TOKEN ausente (configuração da esteira)"
+          [ -n "${HEAD_SHA:-}" ] || fail_pool "HEAD_SHA ausente no evento"
+          if ! post_status "$HEAD_SHA" "pending" "esteira/juiz" "Juiz: pool de revisores iniciado"; then
+            echo "Aviso: nao foi possivel postar pending inicial de esteira/juiz." >&2
+          fi
+
+          echo "== checkout superficial da BASE (AGENTS/docs) com assert de presenca"
+          mkdir -p /tmp/workspace-base
+          cd /tmp/workspace-base
+          git init -q . 2>/dev/null || true
+          git remote remove origin 2>/dev/null || true
+          git remote add origin "https://x-access-token:$REVIEW_TOKEN@git.resolvoia.com.br/$REPO.git"
+          git fetch -q --depth=1 origin "$BASE_REF"
+          git checkout -q FETCH_HEAD
+          # AGENTS.md e a doc principal quando existe; sua ausencia NAO aborta o
+          # juiz (maioria dos repos nao tem): o pool le AGENTS.md/CLAUDE.md/
+          # README.md/docs/ presentes ou segue sem regras locais declaradas.
+          if [ -s AGENTS.md ]; then
+            echo "workspace-base: AGENTS.md presente"
+          elif [ -s CLAUDE.md ] || [ -s README.md ]; then
+            echo "workspace-base: sem AGENTS.md; CLAUDE.md/README.md presentes (juiz le o que houver)"
+          else
+            echo "workspace-base: sem docs na raiz; juiz segue sem regras locais declaradas" >&2
+          fi
+
+          echo "== baixar skill do juiz + config do pool DA BASE (ref=$BASE_REF)"
+          mkdir -p /tmp/review-scripts
+          api_call "/contents/packages/shared/src/skills/pipeline-reviewer/SKILL.md?ref=$BASE_REF" /tmp/juiz.json || fail_pool "skill do juiz indisponivel na base apos retries"
+          python3 -c "import json,base64; d=json.load(open('/tmp/juiz.json')); c=d.get('content',''); open('/tmp/juiz.md','w').write(base64.b64decode(c.replace(chr(10),'')).decode() if c else '')"
+          [ -s /tmp/juiz.md ] || fail_pool "skill do juiz vazia na base"
+          grep -q "VEREDITO" /tmp/juiz.md || fail_pool "skill do juiz sem o token VEREDITO (template dessincronizado?)"
+
+          api_call "/contents/.gitea/review-agents.json?ref=$BASE_REF" /tmp/review-agents.json || fail_pool "review-agents.json indisponivel na base apos retries"
+          python3 -c "import json,base64; d=json.load(open('/tmp/review-agents.json')); c=d.get('content',''); open('/tmp/review-agents-decoded.json','w').write(base64.b64decode(c.replace(chr(10),'')).decode() if c else '')"
+          [ -s /tmp/review-agents-decoded.json ] || fail_pool "review-agents.json vazio na base"
+          python3 -c "import json; d=json.load(open('/tmp/review-agents-decoded.json')); assert isinstance(d.get('agents'), list) and len(d['agents'])>0, 'agents vazio'; print('pool configurado:', len(d['agents']), 'agente(s)')" || fail_pool "review-agents.json invalido (sem agents)"
+
+          echo "== baixar orquestrador do pool DA BASE e executar"
+          api_call "/contents/packages/shared/src/skills/pipeline-reviewer/scripts/review-pool.mjs?ref=$BASE_REF" /tmp/review-pool.json || fail_pool "review-pool.mjs indisponivel na base apos retries"
+          python3 -c "import json,base64; d=json.load(open('/tmp/review-pool.json')); c=d.get('content',''); open('/tmp/review-pool.mjs','w').write(base64.b64decode(c.replace(chr(10),'')).decode() if c else '')"
+          [ -s /tmp/review-pool.mjs ] || fail_pool "review-pool.mjs vazio na base"
+          node --check /tmp/review-pool.mjs || fail_pool "review-pool.mjs com erro de sintaxe"
+
+          # Resumo deterministico do job anterior (artefato compartilhado via Gitea Actions).
+          # Gitea Actions nao compartilha /tmp entre jobs: o summary vem do download-artifact quando disponivel;
+          # sem ele, o juiz roda com a nota "sem resumo" (o deterministico ja passou pelo needs).
+          export DETERMINISTIC_SUMMARY_FILE="${DETERMINISTIC_SUMMARY_FILE:-/tmp/review-out/deterministic-summary.txt}"
+          if [ ! -s "$DETERMINISTIC_SUMMARY_FILE" ]; then
+            mkdir -p "$(dirname "$DETERMINISTIC_SUMMARY_FILE")"
+            printf '## Esteira — checks determinísticos\n\n- (resumo nao compartilhado entre jobs; deterministico passou pelo needs)\n' > "$DETERMINISTIC_SUMMARY_FILE"
+          fi
+          export WORKSPACE_BASE=/tmp/workspace-base
+          set +e
+          node /tmp/review-pool.mjs
+          pool_exit=$?
+          set -e
+          if [ $pool_exit -ne 0 ]; then
+            echo "review-pool saiu $pool_exit (veredito nao-APROVAR ou pool esgotado; status ja postado pelo orquestrador)" >&2
+            exit 1
+          fi
+          echo "juiz OK (APROVAR com review APPROVED 2xx + esteira/juiz=success)"
